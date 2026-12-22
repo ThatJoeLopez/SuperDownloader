@@ -29,13 +29,15 @@ from urllib.parse import parse_qs, urlparse
 import yt_dlp
 from yt_dlp.utils import DownloadCancelled
 
-from . import paths
+from . import instagram, paths
 from .browsers import NONE_SOURCE, LoginSource
 from .errors import ErrorInfo, Status, classify_error, login_attempts_failed, ready
+from .instagram import PostInfo, Slide
 
 log = logging.getLogger(__name__)
 
 MP3_KBPS = 192
+PHOTO_TRIES = 3
 # Words users see next to heights.
 HEIGHT_NAMES = {2160: "4K", 1440: "2K", 720: "HD", 1080: "Full HD", 4320: "8K"}
 PARTIAL_SUFFIXES = (".part", ".ytdl", ".temp", ".tmp")
@@ -282,6 +284,8 @@ class CheckResult:
     login: LoginSource = NONE_SOURCE       # the browser login that worked (download with this one)
     # (login key, result) for each login tried that didn't work, in order.
     failed_logins: tuple[tuple[str, Status], ...] = ()
+    post: PostInfo | None = None           # an Instagram photo or carousel (single videos have none)
+    caption: str = ""                      # the Instagram post's text, if it has any
 
     @property
     def used_login(self) -> bool:
@@ -293,7 +297,9 @@ class CheckResult:
 
     @property
     def formats(self) -> list[OutputFormat]:
-        """Output formats this source supports."""
+        """Output formats this source supports (none for a post with only photos: those are JPGs)."""
+        if self.post is not None:
+            return [f for f in FORMATS if f.kind == "video"] if self.post.videos else []
         return [f for f in FORMATS if self.has_video or f.kind != "video"]
 
 
@@ -308,6 +314,7 @@ class Progress:
     item: int = 1              # 1-based index when downloading several videos
     items: int = 1
     title: str = ""
+    unit: str = "video"        # what ``item`` counts: "video" or "slide"
 
 
 @dataclass
@@ -322,6 +329,8 @@ class DownloadJob:
     clip: tuple[float, float] | None = None    # (start, end) seconds: download only this part
     subtitles: SubtitleChoice | None = None
     name_prefix: str = ""                      # project prefix, e.g. "Nike_Spring_2026-09-25_"
+    slides: tuple[int, ...] = ()               # Instagram carousel: only these slides (empty = all)
+    save_caption: bool = False                 # Instagram: also save the post's text as .txt
 
 
 @dataclass
@@ -329,6 +338,8 @@ class DownloadResult:
     files: list[Path] = field(default_factory=list)
     failures: list[tuple[str, ErrorInfo]] = field(default_factory=list)
     cancelled: bool = False
+    count: int = 0             # how many videos or slides were asked for
+    unit: str = "video"        # what ``count`` counts: "video" or "slide"
 
     @property
     def error(self) -> ErrorInfo | None:
@@ -566,7 +577,7 @@ def default_quality(qualities: list[Quality], preferred: str) -> Quality | None:
     return qualities[0]
 
 
-FINAL_EXTS = tuple(sorted({"mp4", "mp3", "mov", "wav", "jpg"}))
+FINAL_EXTS = tuple(sorted({"mp4", "mp3", "mov", "wav", "jpg", "txt"}))
 
 
 def unique_stem(folder: Path, stem: str, ext: str) -> str:
@@ -787,7 +798,13 @@ class Engine:
                  "yes" if req.password else "no", "yes" if req.referer else "no")
         try:
             with yt_dlp.YoutubeDL({**opts, "extract_flat": "in_playlist"}) as ydl:
-                info = ydl.extract_info(url, download=False)
+                if instagram.is_post_url(url):
+                    info, post = _read_post(ydl, url)
+                    if post:
+                        return self._post_result(post)
+                    info = ydl.process_ie_result(info, download=False)
+                else:
+                    info = ydl.extract_info(url, download=False)
             if info is None:
                 raise yt_dlp.utils.ExtractorError("No video could be found", expected=True)
 
@@ -816,12 +833,19 @@ class Engine:
             )
             return CheckResult(ready(), url=info.get("webpage_url") or url, video=video,
                                qualities=qualities, playlist=playlist, subtitles=list_subtitles(info),
-                               has_video=bool(qualities))
+                               has_video=bool(qualities), caption=_caption_of(info))
         except Exception as e:  # noqa: BLE001 - every failure becomes a state
             result = self._classify(e, req.login, req.password, req.referer)
             log.info("Check failed: %s", result.status.value)
             log.debug("Check failure detail: %s", result.detail)
             return CheckResult(result)
+
+    @staticmethod
+    def _post_result(post: PostInfo) -> CheckResult:
+        video = VideoInfo(title=post.title, uploader=post.author, thumbnail=post.slides[0].preview_url,
+                          webpage_url=post.url, site="Instagram")
+        return CheckResult(ready(), url=post.url, video=video, has_video=bool(post.videos), post=post,
+                           caption=post.caption)
 
     @staticmethod
     def _playlist_from(info: dict, pure: bool) -> PlaylistInfo:
@@ -856,32 +880,156 @@ class Engine:
 
     def download(self, job: DownloadJob, on_progress: Callable[[Progress], None]) -> DownloadResult:
         self._cancel.clear()
-        result = DownloadResult()
+        result = DownloadResult(count=len(job.urls))
         folder = Path(job.folder)
         folder.mkdir(parents=True, exist_ok=True)
         total = len(job.urls)
         for index, url in enumerate(job.urls, start=1):
-            if self._cancel.is_set():
-                result.cancelled = True
+            if instagram.is_post_url(url) and total == 1:
+                self._download_post(url, job, folder, result, on_progress)
+            elif not self._add_file(result, lambda: self._download_one(url, job, folder, index, total, on_progress)):
                 break
-            try:
-                path = self._download_one(url, job, folder, index, total, on_progress)
-                result.files.append(path)
-            except _Cancelled:
-                result.cancelled = True
-                break
-            except _Failed as f:
-                result.failures.append((f.title, f.info))
-                if f.info.status is Status.CANCELLED:
-                    result.cancelled = True
-                    break
-                if f.info.status in (Status.SAVE_FAILED, Status.APP_PROBLEM, Status.COOKIES_LOCKED,
-                                     Status.COOKIES_UNREADABLE):
-                    break  # the next videos would fail the same way
         return result
 
+    def _add_file(self, result: DownloadResult, download: Callable[[], Path]) -> bool:
+        """Run one download and record its file or failure. False: stop, don't start the next one."""
+        if self._cancel.is_set():
+            result.cancelled = True
+            return False
+        try:
+            result.files.append(download())
+        except _Cancelled:
+            result.cancelled = True
+            return False
+        except _Failed as f:
+            result.failures.append((f.title, f.info))
+            if f.info.status is Status.CANCELLED:
+                result.cancelled = True
+                return False
+            # With these, the next ones would fail the same way.
+            return f.info.status not in (Status.SAVE_FAILED, Status.APP_PROBLEM, Status.COOKIES_LOCKED,
+                                         Status.COOKIES_UNREADABLE)
+        return True
+
+    # -- Instagram posts -------------------------------------------------------------------
+
+    def _download_post(self, url: str, job: DownloadJob, folder: Path, result: DownloadResult,
+                       on_progress: Callable[[Progress], None]) -> None:
+        """Download an Instagram link: the chosen slides of a photo post or carousel, or the video.
+
+        The post is read again here even though it was just checked: its file links expire, and
+        this download may have been waiting in the queue.
+        """
+        on_progress(Progress(None, None, None, None, None, "starting"))
+        opts = self._base_opts(job.login, job.password, job.referer, _YdlLogger(self.redact))
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info, post = _read_post(ydl, url)
+                if post is None:  # a single video or reel
+                    self._add_file(result, lambda: self._download_one(url, job, folder, 1, 1, on_progress, info))
+                    return
+                self._download_slides(ydl, post, job, folder, result, on_progress)
+        except Exception as e:  # noqa: BLE001 - every failure becomes a state
+            info = self._classify(e, job.login, job.password, job.referer)
+            log.info("Reading the post failed: %s", info.status.value)
+            log.debug("Post failure detail: %s", info.detail)
+            result.failures.append((url, info))
+
+    def _download_slides(self, ydl, post: PostInfo, job: DownloadJob, folder: Path, result: DownloadResult,
+                         on_progress: Callable[[Progress], None]) -> None:
+        slides = post.pick(job.slides)
+        if not slides:
+            raise RuntimeError("The chosen slides are no longer in this post")
+        result.count, result.unit = len(slides), "slide"
+        if len(slides) > 1:  # several files: keep them together in a folder of their own
+            folder = folder / (job.name_prefix + post.base_name)
+        created = not folder.exists()
+        folder.mkdir(parents=True, exist_ok=True)
+        log.info("Downloading %d of %d slides (%d photos in the post)", len(slides), len(post.slides), post.photos)
+        # Clips and subtitles are for single videos.
+        video_job = dataclasses.replace(job, quality=None, clip=None, subtitles=None, save_caption=False)
+
+        for i, slide in enumerate(slides, start=1):
+            def progress(p: Progress, i=i) -> None:
+                on_progress(dataclasses.replace(p, item=i, items=len(slides), title=post.title, unit="slide"))
+
+            stem = job.name_prefix + post.file_stem(slide)
+            if slide.is_photo:
+                go_on = self._add_file(result, lambda: self._download_photo(ydl, slide, folder, stem, job, progress))
+            else:
+                go_on = self._add_file(result, lambda: self._download_one(
+                    post.url, video_job, folder, i, len(slides), progress, slide.info, stem))
+            if not go_on:
+                break
+        if result.files and job.save_caption and not result.cancelled:
+            _save_caption(folder, job.name_prefix + post.base_name, post.caption)
+        if created and not result.files:
+            try:
+                folder.rmdir()  # only succeeds if it's empty
+            except OSError:
+                pass
+
+    def _download_photo(self, ydl, slide: Slide, folder: Path, stem: str, job: DownloadJob,
+                        on_progress: Callable[[Progress], None]) -> Path:
+        title = f"Slide {slide.number}"
+        try:
+            for url in slide.image_urls:
+                jpeg = instagram.to_jpeg(self._fetch_image(ydl, url, on_progress))
+                if jpeg:
+                    break
+                log.info("%s: unreadable image, trying the next size", title)
+            else:
+                raise RuntimeError("The photo couldn't be read")
+            final = folder / f"{unique_stem(folder, stem, 'jpg')}.jpg"
+            partial = final.with_name(final.name + ".part")
+            try:
+                partial.write_bytes(jpeg)
+                partial.replace(final)
+            finally:
+                partial.unlink(missing_ok=True)
+            return final
+        except DownloadCancelled:
+            raise _Cancelled() from None
+        except Exception as e:  # noqa: BLE001 - every failure becomes a state
+            info = self._classify(e, job.login, job.password, job.referer)
+            log.info("%s failed: %s", title, info.status.value)
+            raise _Failed(title, info) from None
+
+    def _fetch_image(self, ydl, url: str, on_progress: Callable[[Progress], None]) -> bytes:
+        request = yt_dlp.networking.Request(url, headers={"Referer": "https://www.instagram.com/"})
+        for attempt in range(1, PHOTO_TRIES + 1):
+            try:
+                with ydl.urlopen(request) as resp:
+                    total = int(resp.headers.get("Content-Length") or 0) or None
+                    data = bytearray()
+                    while True:
+                        if self._cancel.is_set():
+                            raise DownloadCancelled("Cancelled by user")
+                        chunk = resp.read(64 * 1024)
+                        if not chunk:
+                            break
+                        data += chunk
+                        on_progress(Progress(min(100.0, 100 * len(data) / total) if total else None, None, None,
+                                             len(data), total, "downloading"))
+                if total and len(data) < total:
+                    raise yt_dlp.networking.exceptions.IncompleteRead(len(data), total - len(data))
+                return bytes(data)
+            except yt_dlp.networking.exceptions.RequestError as e:
+                status = getattr(e, "status", None)
+                if attempt == PHOTO_TRIES or (status and 400 <= status < 500 and status != 429):
+                    raise
+                log.info("Photo download interrupted; trying again")
+                if self._cancel.wait(attempt):
+                    raise DownloadCancelled("Cancelled by user") from None
+        raise AssertionError("unreachable")
+
+    # -- one video -------------------------------------------------------------------------
+
     def _download_one(self, url: str, job: DownloadJob, folder: Path, index: int, total: int,
-                      on_progress: Callable[[Progress], None]) -> Path:
+                      on_progress: Callable[[Progress], None], extracted: dict | None = None,
+                      name: str | None = None) -> Path:
+        """``extracted`` is yt-dlp's unprocessed result if the link was already read, and ``name``
+        a file name to use instead of the title (the project prefix is already in it)."""
         logger = _YdlLogger(self.redact)
         fmt = job.fmt
         opts = self._base_opts(job.login, job.password, job.referer, logger)
@@ -930,7 +1078,8 @@ class Engine:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 # Resolve the video and pick formats first, so we know the title and can
                 # choose a file name that doesn't overwrite anything.
-                info = ydl.extract_info(url, download=False)
+                info = (ydl.process_ie_result(copy.copy(extracted), download=False) if extracted
+                        else ydl.extract_info(url, download=False))
                 if info is None:
                     raise yt_dlp.utils.ExtractorError("No video could be found", expected=True)
                 if self._cancel.is_set():
@@ -939,8 +1088,10 @@ class Engine:
                 state.title = title
                 state.parts = info.get("requested_formats") or []
                 state.duration = info.get("duration")
-                base = Path(ydl.prepare_filename(info, outtmpl="%(title)s")).name or "video"
-                stem = unique_stem(folder, job.name_prefix + base + clip_suffix(job.clip), fmt.ext)
+                if name is None:
+                    base = Path(ydl.prepare_filename(info, outtmpl="%(title)s")).name or "video"
+                    name = job.name_prefix + base + clip_suffix(job.clip)
+                stem = unique_stem(folder, name, fmt.ext)
                 # Files that get converted afterwards are downloaded under a temporary name.
                 download_stem = stem + ".source" if fmt.convert else stem
                 ydl.params["outtmpl"]["default"] = download_stem.replace("%", "%%") + ".%(ext)s"
@@ -973,11 +1124,12 @@ class Engine:
             raise _Failed(title, outcome)
 
         final = final or folder / f"{stem}.{fmt.ext}"
-        if final.is_file():
+        if not final.is_file():
+            final = _find_output(folder, stem, before, exclude_ext=(".srt",))
+        if final:
+            if job.save_caption:
+                _save_caption(folder, stem, _caption_of(info))
             return final
-        found = _find_output(folder, stem, before, exclude_ext=(".srt",))
-        if found:
-            return found
         raise _Failed(title, classify_error("Download finished but the file was not found"))
 
     def _convert(self, src: Path, dst: Path, kind: str, fps: float | None, duration: float | None,
@@ -1048,6 +1200,47 @@ class Engine:
                     time.sleep(0.2 * (attempt + 1))
             else:
                 log.warning("Could not remove partial file %s", name)
+
+
+def _read_post(ydl, url: str) -> tuple[dict, PostInfo | None]:
+    """Read an Instagram link. The post is None for a single video or reel; then the first value
+    is yt-dlp's unprocessed result, ready for ``process_ie_result``."""
+    before = ydl.params.get("ignore_no_formats_error")
+    ydl.params["ignore_no_formats_error"] = True  # a photo is "a video without formats"
+    try:
+        info = ydl.extract_info(url, download=False, process=False)
+        for _ in range(3):  # share links lead to the post in a step or two
+            if not info or info.get("_type") not in ("url", "url_transparent"):
+                break
+            url = info["url"]
+            info = ydl.extract_info(url, download=False, process=False)
+        if not info:
+            raise yt_dlp.utils.ExtractorError("No media found", expected=True)
+        if info.get("entries") is not None:
+            info = {**info, "entries": list(info["entries"])}
+    finally:
+        ydl.params["ignore_no_formats_error"] = before
+    post = instagram.parse_post(info, url)
+    if post is None and not (info.get("formats") or info.get("url")):
+        raise yt_dlp.utils.ExtractorError("No media found in this post", expected=True)
+    return info, post
+
+
+def _caption_of(info: dict) -> str:
+    """The text of an Instagram post; empty for other sites."""
+    if not (info.get("extractor_key") or "").startswith("Instagram"):
+        return ""
+    return (info.get("description") or "").strip()
+
+
+def _save_caption(folder: Path, stem: str, caption: str) -> None:
+    if not caption:
+        return
+    try:
+        path = folder / f"{unique_stem(folder, stem, 'txt')}.txt"
+        path.write_text(caption + "\n", encoding="utf-8")
+    except OSError as e:  # the photos and videos are saved; don't report the whole post as failed
+        log.warning("Could not save the caption: %s", e)
 
 
 def _find_output(folder: Path, stem: str, before: set[str], exclude_ext: tuple[str, ...] = ()) -> Path | None:

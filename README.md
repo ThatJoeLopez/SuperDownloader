@@ -1,6 +1,6 @@
 # Super Downloader
 
-A simple app for Windows and Mac for downloading videos. Paste a link and the app tells you
+A simple app for Windows and Mac for downloading videos, and photos and carousels from Instagram. Paste a link and the app tells you
 right away whether it will work. Pick a quality and a format, then download. It runs on
 [yt-dlp](https://github.com/yt-dlp/yt-dlp), with FFmpeg and Deno built in, so there's nothing else
 to install.
@@ -23,11 +23,14 @@ The first time you open it there's a one-time security prompt; see [Installing](
   - **ProRes 422 HQ (.mov)**
   - **MP3** or **WAV** audio
   - the **full-resolution thumbnail** as a JPG
+- **Instagram photos and carousels.** See every slide, untick the ones you don't want, and save the rest: photos as JPG
+  in the largest size Instagram offers, videos in the format you pick.
 - **Queue.** Keep pasting while something downloads, or paste a whole list of links at once.
 - **History.** Every past download is one compact line; failed ones are red. Click one to download it again with the same settings.
 - **More options** (hidden until you need them):
   - **Clip** a time range.
   - Save **subtitles** as `.srt`.
+  - Save an Instagram post's **caption** as `.txt`.
   - Set a **Client / Project**, which picks the folder and the file-name prefix.
 - **Private videos:** the app tries the login saved in each of your browsers, the one you used most recently
   first, until one works. It remembers which one worked for each site. Your password is never seen or stored.
@@ -112,6 +115,15 @@ tried first for that site next time. If none works, the message says which brows
 | Safari | not on Windows | ✅ Needs **Full Disk Access** for Super Downloader |
 
 **Playlists.** The app asks whether you want just this video (the default) or all of them. A full playlist is saved in a folder named after it.
+
+**Instagram posts.** Paste the link to a post. A carousel shows all its slides, ticked; click one to leave it out.
+- Files are named `username_postID_01.jpg`, `_02.mp4` and so on, numbered by their place in the post. Two or more
+  slides go into a folder named `username_postID`; a single photo or slide goes straight into your save folder. A project
+  prefix is added as usual.
+- Photos are always JPG. *Format* applies to the videos in the post.
+- **More options → Save the caption as a text file** saves the post's text next to the files. It works for reels too.
+- When you paste several links at once, every slide of each post is saved.
+- Private posts need your browser login, like private videos. Whole profiles aren't supported.
 
 ### Keyboard
 
@@ -215,6 +227,7 @@ you can fix) and red (failed). Success stays neutral, so the screen doesn't fill
 .venv\Scripts\python -m app.main          # run from source
 .venv\Scripts\python -m pytest            # all tests (UI tests need a desktop session)
 set VD_NETWORK_TESTS=1                    # also run the test that downloads from PyPI
+set VD_INSTAGRAM_TESTS=1                  # also check a few public Instagram posts
 .venv\Scripts\python scripts\acceptance_smoke.py   # live YouTube/Vimeo checks
 ```
 
@@ -226,10 +239,12 @@ set VD_NETWORK_TESTS=1                    # also run the test that downloads fro
 app/
   main.py          entry point: logging, settings migration, engine bootstrap, window; --selftest
   ui_main.py       main window: form, queue panel, history panel
+  ui_slides.py     slide picker for Instagram carousels
   ui_settings.py   settings window
   ui_common.py     tooltip, Show in folder, "done" notification
   theme.py         brand colors → CustomTkinter theme
   engine.py        yt-dlp wrapper: check, qualities, formats, clips, subtitles, download, convert, cancel
+  instagram.py     reads the photos and videos in an Instagram post
   jobs.py          download queue (one at a time, background thread)
   history.py       download history (history.json)
   errors.py        classify_error: every error becomes one plain-English state
@@ -262,5 +277,5 @@ engine, the app uses the built-in one instead.
   is included in the build. Source code: [ffmpeg.org](https://ffmpeg.org/download.html).
 - **Deno**: MIT. **CustomTkinter**: MIT. **Pillow**: MIT-CMU. **tkinterdnd2 / tkdnd**: MIT / BSD.
 
-Use this app only for videos you have the right to download. It doesn't remove or bypass copy protection (DRM)
+Use this app only for videos and photos you have the right to download. It doesn't remove or bypass copy protection (DRM)
 and never will.

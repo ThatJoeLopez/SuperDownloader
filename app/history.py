@@ -36,7 +36,8 @@ class HistoryEntry:
     files: list = field(default_factory=list)       # saved file paths (strings)
     folder: str = ""
     error: str = ""                                  # plain-English reason when it failed
-    count: int = 1                                   # videos in this session (playlists)
+    count: int = 1                                   # videos (playlists) or slides in this session
+    unit: str = "video"                              # what ``count`` counts: "video" or "slide"
     failed_count: int = 0
     used_login: bool = False
     referer: str = ""
@@ -45,6 +46,8 @@ class HistoryEntry:
     subtitles: str = ""                              # language code, "" for none
     subtitles_auto: bool = False
     playlist_all: bool = False
+    slides: list = field(default_factory=list)       # chosen slides of an Instagram carousel; empty = all
+    save_caption: bool = False
 
     def first_file(self) -> Path | None:
         for f in self.files:

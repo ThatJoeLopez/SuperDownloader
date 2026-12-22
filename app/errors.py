@@ -387,6 +387,9 @@ def classify_error(exc: BaseException | str, *, browser: str | None = None,
     if any(type(e).__name__ in ("DownloadCancelled", "UserCancelled") for e in chain):
         status = Status.CANCELLED
 
+    if "[instagram:user]" in combined.lower() and status in (
+            None, Status.NEEDS_UPDATE, Status.NEEDS_LOGIN, Status.RATE_LIMITED):
+        status = Status.UNSUPPORTED  # a profile link; an update, a login or waiting wouldn't help
     if status is None:
         status = Status.UNKNOWN
 
@@ -397,6 +400,19 @@ def _message_for(status: Status, browser: str | None, password_given: bool,
                  referer_given: bool, text: str) -> str:
     who = browser or "your browser"
     low = text.lower()
+    # yt-dlp starts Instagram errors with "[Instagram]", "[instagram:user]" or "[instagram:story]".
+    # Posts can be photos, so these messages don't talk about videos.
+    if "[instagram:user]" in low and status is Status.UNSUPPORTED:
+        return ("This is a link to a whole Instagram profile. Open the post you want, copy its link and paste "
+                "that instead.")
+    if "[instagram" in low:
+        if status is Status.NEEDS_LOGIN and not browser:
+            return (f"Instagram didn't show this post. It may be private or deleted, or Instagram wants you to sign "
+                    f"in first. Log into Instagram {_in_your_browser()}, then click Retry.")
+        if status is Status.UNSUPPORTED:
+            return "Couldn't find any photos or videos in this Instagram post."
+        if status is Status.REMOVED:
+            return "This Instagram post isn't available. It may have been removed by its owner."
     if status is Status.NEEDS_LOGIN:
         if browser:
             return (f"The login from {browser} didn't work. Make sure you're logged into the site in "

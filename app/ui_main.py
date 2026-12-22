@@ -13,6 +13,7 @@ import queue
 import sys
 import threading
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import messagebox
 from typing import Callable
@@ -62,6 +63,7 @@ from .ui_common import (
     set_window_icon,
     show_in_folder,
 )
+from .ui_slides import SlidePicker, square_thumbnail
 
 log = logging.getLogger(__name__)
 
@@ -79,8 +81,8 @@ RETRYABLE = {Status.NETWORK, Status.RATE_LIMITED, Status.NEEDS_UPDATE, Status.UN
 LOGIN_HOSTS = ("vimeo.com",)  # sites where the login option is offered up front
 
 # Sections in the order they appear on screen.
-SECTIONS = ("header", "url", "spinner", "banner", "login", "password", "referer", "preview", "playlist",
-            "options", "more", "progress", "done", "queue", "update", "history")
+SECTIONS = ("header", "url", "spinner", "banner", "login", "password", "referer", "preview", "slides",
+            "playlist", "options", "more", "progress", "done", "queue", "update", "history")
 
 try:  # drag and drop of links onto the window (optional; the app works without it)
     from tkinterdnd2 import DND_TEXT, TkinterDnD
@@ -197,7 +199,7 @@ class MainWindow(ctk.CTk, _DnDBase):
         url.grid_columnconfigure(0, weight=1)
         self.url_var = tk.StringVar()
         self.url_entry = ctk.CTkEntry(url, textvariable=self.url_var, height=38,
-                                      placeholder_text="Paste a video link (or several) here")
+                                      placeholder_text="Paste a video or Instagram link (or several) here")
         self.url_entry.grid(row=0, column=0, sticky="ew")  # links are checked as soon as they're pasted
         self.url_var.trace_add("write", self._on_url_changed)
 
@@ -266,6 +268,9 @@ class MainWindow(ctk.CTk, _DnDBase):
         self.meta_label = ctk.CTkLabel(prev, text="", text_color=MUTED, justify="left", anchor="w", wraplength=300)
         self.meta_label.grid(row=1, column=1, sticky="nw", padx=(0, 10), pady=(2, 10))
 
+        # -- slides of an Instagram carousel ------------------------------------------------
+        self.slides = SlidePicker(self._section("slides"))
+
         # -- playlist -----------------------------------------------------------------------
         pl = self._section("playlist")
         pl.grid_columnconfigure(0, weight=1)
@@ -286,6 +291,8 @@ class MainWindow(ctk.CTk, _DnDBase):
         Tooltip(self.format_menu, "Original: the video as the site has it (fastest).\n"
                                   "Edit-ready: H.264 at a constant frame rate, for Premiere and Resolve.\n"
                                   "ProRes 422 HQ: a .mov for editing (large files).")
+        self.photo_note = ctk.CTkLabel(opt, text="Photos are saved as JPG, in the largest size Instagram offers.",
+                                       text_color=MUTED, anchor="w", height=38)
         self.download_btn = ctk.CTkButton(opt, text="Download", width=130, height=38,
                                           font=ctk.CTkFont(size=14, weight="bold"), command=self.start_download)
         self.download_btn.grid(row=1, column=2, sticky="e", padx=(8, 0))
@@ -305,9 +312,9 @@ class MainWindow(ctk.CTk, _DnDBase):
         more = self._section("more", corner_radius=8, fg_color=theme.SURFACE)
         more.grid_columnconfigure(1, weight=1)
         self.clip_var = tk.BooleanVar(value=False)
-        ctk.CTkCheckBox(more, text="Only part of the video", variable=self.clip_var,
-                        command=self._on_clip_toggled).grid(row=0, column=0, columnspan=2, sticky="w", padx=12,
-                                                            pady=(12, 0))
+        self.clip_check = ctk.CTkCheckBox(more, text="Only part of the video", variable=self.clip_var,
+                                          command=self._on_clip_toggled)
+        self.clip_check.grid(row=0, column=0, columnspan=2, sticky="w", padx=12, pady=(12, 0))
         clip_row = ctk.CTkFrame(more, fg_color="transparent")
         self.clip_row = clip_row
         ctk.CTkLabel(clip_row, text="From").pack(side="left")
@@ -326,6 +333,9 @@ class MainWindow(ctk.CTk, _DnDBase):
                                            command=lambda _v: self._refresh_folder_label())
         self.project_box.set("")
         self.project_box.grid(row=3, column=1, sticky="ew", padx=(0, 12), pady=(10, 12))
+        self.caption_var = tk.BooleanVar(value=False)
+        self.caption_check = ctk.CTkCheckBox(more, text="Save the caption as a text file", variable=self.caption_var)
+        self.caption_check.grid(row=4, column=0, columnspan=2, sticky="w", padx=12, pady=(0, 12))
         self.project_box._entry.bind("<KeyRelease>", lambda _e: self._refresh_folder_label(), add="+")
         Tooltip(self.project_box, "Optional. Type \"Client / Project\": files go into that folder and are "
                                   "named Client_Project_date_Title.")
@@ -597,6 +607,14 @@ class MainWindow(ctk.CTk, _DnDBase):
             self.events.put(("check", token, res))
             if res.ok and res.video and res.video.thumbnail:
                 self.events.put(("thumb", token, fetch_thumbnail(res.video.thumbnail)))
+            if res.ok and res.post and len(res.post.slides) > 1:
+                def preview(slide):
+                    if token == self._token:  # skip the rest once the user has moved on
+                        square = square_thumbnail(fetch_thumbnail(slide.preview_url))
+                        self.events.put(("slide_thumb", token, (slide.number, square)))
+
+                with ThreadPoolExecutor(4, thread_name_prefix="slide-preview") as pool:
+                    list(pool.map(preview, res.post.slides))
 
         threading.Thread(target=work, name="check", daemon=True).start()
 
@@ -605,6 +623,7 @@ class MainWindow(ctk.CTk, _DnDBase):
         self.last_error = None
         self.saved_files = []
         self._set_thumbnail(None)
+        self.slides.clear()
 
     def _login_needed(self) -> bool:
         return self.last_error is not None and self.last_error.status in LOGIN_STATES
@@ -638,6 +657,7 @@ class MainWindow(ctk.CTk, _DnDBase):
         v = res.video
         self.title_label.configure(text=v.title if v else "")
         meta = [x for x in (v.uploader if v else None, human_duration(v.duration) if v else None,
+                            res.post.summary if res.post else None,
                             v.site if v else None) if x]
         self.meta_label.configure(text="  ·  ".join(meta))
 
@@ -647,9 +667,15 @@ class MainWindow(ctk.CTk, _DnDBase):
             chosen = default_quality(res.qualities, self.settings.default_quality)
             self.quality_menu.set(chosen.display if chosen else values[0])
         formats = res.formats
-        self.format_menu.configure(values=[f.label for f in formats])
-        preferred = format_by_key(self.settings.default_format)
-        self.format_menu.set(preferred.label if preferred in formats else formats[0].label)
+        if formats:
+            self.format_menu.configure(values=[f.label for f in formats])
+            preferred = format_by_key(self.settings.default_format)
+            self.format_menu.set(preferred.label if preferred in formats else formats[0].label)
+        self.format_label.configure(text="Format for the videos (photos are saved as JPG)"
+                                    if res.post and res.post.photos else "Format")
+        if res.post and len(res.post.slides) > 1:
+            self.slides.show(res.post.slides)
+            self._visible.add("slides")
 
         subs = [NO_SUBTITLES] + [s.label for s in res.subtitles]
         self.subs_menu.configure(values=subs)
@@ -771,6 +797,8 @@ class MainWindow(ctk.CTk, _DnDBase):
         return next((q for q in self.result.qualities if q.display == shown), self.result.qualities[0])
 
     def _selected_format(self) -> OutputFormat:
+        if self.result is not None and self.result.ok and not self.result.formats:
+            return format_by_key(None)  # only photos: there's nothing to choose
         shown = self.format_menu.get()
         return next((f for f in FORMATS_BY_KEY.values() if f.label == shown), format_by_key(None))
 
@@ -783,16 +811,34 @@ class MainWindow(ctk.CTk, _DnDBase):
     def _on_format_changed(self, relayout: bool = True) -> None:
         fmt = self._selected_format()
         show_quality = fmt.uses_quality and bool(self.result and self.result.qualities)
-        self._place_menus(show_quality)
+        self._place_menus(show_quality, show_format=not self.result or bool(self.result.formats))
+        self._place_more_options()
         has_subs = bool(self.result and self.result.subtitles) and fmt.kind == "video"
         for w in (self.subs_label, self.subs_menu):
             w.grid() if has_subs else w.grid_remove()
         if relayout:
             self._relayout()
 
-    def _place_menus(self, show_quality: bool) -> None:
-        """Quality and Format side by side; Format takes both columns when there's no quality to pick."""
-        if show_quality:
+    def _place_more_options(self) -> None:
+        """A post has no clip range (it's not one video); only Instagram has captions to save."""
+        res = self.result
+        if res is not None and res.post is not None:
+            self.clip_var.set(False)
+            self.clip_check.grid_remove()
+            self.clip_row.grid_remove()
+        else:
+            self.clip_check.grid()
+        self.caption_check.grid() if res is not None and res.caption else self.caption_check.grid_remove()
+
+    def _place_menus(self, show_quality: bool, show_format: bool = True) -> None:
+        """Quality and Format side by side; Format takes both columns when there's no quality to pick.
+        A post with only photos has neither."""
+        self.photo_note.grid_remove()
+        if not show_format:
+            for w in (self.quality_label, self.quality_menu, self.format_label, self.format_menu):
+                w.grid_remove()
+            self.photo_note.grid(row=1, column=0, columnspan=2, sticky="w")
+        elif show_quality:
             self.quality_label.grid(row=0, column=0, sticky="w", pady=(0, 2))
             self.quality_menu.grid(row=1, column=0, sticky="ew", padx=(0, 8))
             self.format_label.grid(row=0, column=1, columnspan=1, sticky="w", pady=(0, 2))
@@ -876,6 +922,15 @@ class MainWindow(ctk.CTk, _DnDBase):
         if isinstance(clip, str):
             self._warn(clip)
             return
+        chosen: tuple[int, ...] = ()  # all slides
+        if res.post and len(res.post.slides) > 1:
+            chosen = self.slides.selected
+            if not chosen:
+                self._warn("Tick at least one slide to download.")
+                return
+            if len(chosen) == len(res.post.slides):
+                chosen = ()
+        save_caption = bool(res.caption and self.caption_var.get())
         project = self._project_text()
         folder = self._target_folder()
         problem = self._ensure_folder(folder)
@@ -906,6 +961,8 @@ class MainWindow(ctk.CTk, _DnDBase):
             clip=clip,
             subtitles=subs,
             name_prefix=project_prefix(project),
+            slides=chosen,
+            save_caption=save_caption,
         )
         title = res.video.title if res.video else res.url
         meta = {
@@ -914,6 +971,7 @@ class MainWindow(ctk.CTk, _DnDBase):
             "used_login": use_login, "referer": job.referer or "", "project": project,
             "clip": list(clip) if clip else [], "subtitles": subs.lang if subs else "",
             "subtitles_auto": bool(subs and subs.auto), "playlist_all": playlist_all,
+            "slides": list(chosen), "save_caption": save_caption,
         }
         if project:
             settings_mod.remember_project(self.settings, project)
@@ -937,7 +995,7 @@ class MainWindow(ctk.CTk, _DnDBase):
         self.focus_job = qj
         self._token += 1
         self.stage = "downloading"
-        keep = {n for n in ("login", "password", "referer", "playlist") if n in self._visible}
+        keep = {n for n in ("login", "password", "referer", "slides", "playlist") if n in self._visible}
         self._only("preview", "options", "progress", *keep)
         self._set_options_enabled(False)
         self.progress_bar.configure(mode="indeterminate")
@@ -1031,10 +1089,11 @@ class MainWindow(ctk.CTk, _DnDBase):
             url=m.get("url", qj.job.urls[0]), title=title or m.get("url", ""), ok=bool(r.files),
             site=m.get("site", ""), quality_key=m.get("quality_key", "best"), format_key=m.get("format_key", "original"),
             files=[str(f) for f in r.files], folder=m.get("folder", str(qj.job.folder)), error=err,
-            count=len(qj.job.urls), failed_count=len(r.failures), used_login=m.get("used_login", False),
+            count=r.count or len(qj.job.urls), unit=r.unit, failed_count=len(r.failures), used_login=m.get("used_login", False),
             referer=m.get("referer", ""), project=m.get("project", ""), clip=m.get("clip", []),
             subtitles=m.get("subtitles", ""), subtitles_auto=m.get("subtitles_auto", False),
-            playlist_all=m.get("playlist_all", False),
+            playlist_all=m.get("playlist_all", False), slides=m.get("slides", []),
+            save_caption=m.get("save_caption", False),
         )
         self.history.add(entry)
         self._refresh_history()
@@ -1042,7 +1101,7 @@ class MainWindow(ctk.CTk, _DnDBase):
     def _on_download_done(self, r: DownloadResult) -> None:
         self.progress_bar.stop()
         self._set_options_enabled(True)
-        keep = {n for n in ("login", "password", "referer", "playlist") if n in self._visible}
+        keep = {n for n in ("login", "password", "referer", "slides", "playlist") if n in self._visible}
         if r.cancelled:
             log.info("Download cancelled")
             self.stage = "checked"
@@ -1076,7 +1135,7 @@ class MainWindow(ctk.CTk, _DnDBase):
             first = r.failures[0][1]
             detail = "\n\n".join(f"{title}\n{info.message}\n{info.detail}" for title, info in r.failures)
             self.show_banner(ErrorInfo(Status.UNKNOWN,
-                                       f"{n} video{'s' if n > 1 else ''} couldn't be downloaded. {first.message}",
+                                       f"{n} {r.unit}{'s' if n > 1 else ''} couldn't be downloaded. {first.message}",
                                        detail))
             self.banner.configure(fg_color=theme.WARN_BG)
             self.banner_dot.configure(text_color=theme.WARN)
@@ -1097,6 +1156,7 @@ class MainWindow(ctk.CTk, _DnDBase):
         self.password_var.set("")
         self.referer_var.set("")
         self.clip_var.set(False)
+        self.caption_var.set(False)
         self.clip_start.delete(0, "end")
         self.clip_end.delete(0, "end")
         self._on_clip_toggled(relayout=False)
@@ -1115,6 +1175,7 @@ class MainWindow(ctk.CTk, _DnDBase):
                 w.configure(state=state)
             except (tk.TclError, ValueError):
                 pass
+        self.slides.set_enabled(enabled)
 
     # ======================================================================================
     # Queue panel
@@ -1197,7 +1258,7 @@ class MainWindow(ctk.CTk, _DnDBase):
         bits = ["Failed" if failed else "", entry.site, fmt.label if fmt.key != "original" else "",
                 history_mod.relative_time(entry.when)]
         if entry.count > 1:
-            bits.insert(1, f"{entry.count - entry.failed_count}/{entry.count} videos")
+            bits.insert(1, f"{entry.count - entry.failed_count}/{entry.count} {entry.unit}s")
         meta = ctk.CTkLabel(row, text=" · ".join(b for b in bits if b), anchor="e", text_color=MUTED,
                             cursor="hand2", height=24, font=ctk.CTkFont(size=12))
         meta.grid(row=0, column=2, sticky="e", padx=(8, 8))
@@ -1271,7 +1332,10 @@ class MainWindow(ctk.CTk, _DnDBase):
             self.clip_start.insert(0, format_timecode(entry.clip[0]))
             self.clip_end.delete(0, "end")
             self.clip_end.insert(0, format_timecode(entry.clip[1]))
-        if (entry.project or entry.clip or entry.subtitles) and not self._more_open:
+        if entry.slides and res.post:
+            self.slides.select(entry.slides)
+        self.caption_var.set(entry.save_caption)
+        if (entry.project or entry.clip or entry.subtitles or entry.save_caption) and not self._more_open:
             self.toggle_more()
         if entry.playlist_all and "playlist" in self._visible:
             values = self.playlist_choice.cget("values")
@@ -1396,6 +1460,10 @@ class MainWindow(ctk.CTk, _DnDBase):
                                                  if not payload.is_none else "Trying without a login…")
                 elif kind == "thumb":
                     self._on_thumbnail(payload)
+                elif kind == "slide_thumb":
+                    number, square = payload
+                    if square is not None:
+                        self.slides.set_picture(number, square)
                 elif kind in ("job_added", "job_started"):
                     self._refresh_queue()
                 elif kind == "job_done":
@@ -1548,7 +1616,7 @@ class MainWindow(ctk.CTk, _DnDBase):
 
 def _progress_text(p: Progress) -> tuple[str, float | None]:
     """Plain-English progress line and the percent for the bar (None = unknown)."""
-    prefix = f"Video {p.item} of {p.items} — " if p.items > 1 else ""
+    prefix = f"{p.unit.capitalize()} {p.item} of {p.items} — " if p.items > 1 else ""
     if p.phase == "starting":
         return prefix + "Starting…", None
     if p.phase == "processing":
