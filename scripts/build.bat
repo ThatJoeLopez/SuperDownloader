@@ -86,47 +86,6 @@ if not defined CI pause
 exit /b 0
 
 :fail
-)
-echo Using %PY%
-%PY% --version
-
-rem ---- 2. Virtual environment --------------------------------------------------------------------
-if not exist ".venv\Scripts\python.exe" (
-    echo Creating virtual environment in .venv ...
-    %PY% -m venv .venv || goto :fail
-)
-set "VPY=%CD%\.venv\Scripts\python.exe"
-
-rem ---- 3. Dependencies ---------------------------------------------------------------------------
-echo Installing dependencies ...
-"%VPY%" -m pip install --disable-pip-version-check --upgrade pip >nul || goto :fail
-"%VPY%" -m pip install --disable-pip-version-check -r requirements.txt || goto :fail
-
-rem ---- 4. FFmpeg + Deno (pinned, checksum-verified) ------------------------------------------------
-echo Fetching FFmpeg and Deno ...
-powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\fetch_ffmpeg.ps1" || goto :fail
-
-rem ---- 5. Tests ----------------------------------------------------------------------------------
-echo Running tests ...
-"%VPY%" -m pytest || goto :fail
-
-rem ---- 6. Package --------------------------------------------------------------------------------
-echo Building the exe (this takes a few minutes) ...
-"%VPY%" -m PyInstaller --noconfirm --clean SuperDownloader.spec || goto :fail
-
-rem ---- 7. Self-test the exe (headless: engine, FFmpeg, Deno, offline download, windows) -----------
-powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\selftest.ps1" || (
-    echo The built exe failed its self-test.
-    goto :fail
-)
-
-echo.
-echo Done: %CD%\dist\SuperDownloader.exe
-echo.
-if not defined CI pause
-exit /b 0
-
-:fail
 echo.
 echo BUILD FAILED. See the messages above.
 echo.

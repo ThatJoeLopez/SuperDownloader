@@ -131,7 +131,7 @@ jobs:
 
   mac:
     name: Mac (Apple silicon)
-    runs-on: macos-14   # Apple silicon
+    runs-on: macos-15   # Apple silicon (macos-14 was retired in November 2026)
     timeout-minutes: 60
     env:
       CI: "true"

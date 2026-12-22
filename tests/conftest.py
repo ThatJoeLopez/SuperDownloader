@@ -37,6 +37,23 @@ def ffmpeg_bin(name: str) -> str:
     return shutil.which(name)
 
 
+def open_window(create, tries: int = 5):
+    """``create()``, tried again if Tk couldn't read its own start-up files.
+
+    GitHub's Windows machines now and then refuse to open Tcl's init.tcl for a moment ("Can't find a
+    usable init.tcl ... couldn't read file"). The file is there and the next try works. Any other
+    error, such as no display, is raised at once.
+    """
+    import tkinter as tk
+    for attempt in range(1, tries + 1):
+        try:
+            return create()
+        except tk.TclError as e:
+            if attempt == tries or not ("usable" in str(e) and ".tcl" in str(e)):
+                raise
+            time.sleep(0.2 * attempt)
+
+
 requires_ffmpeg = pytest.mark.skipif(not _ffmpeg_available(), reason="ffmpeg/ffprobe not available")
 
 
