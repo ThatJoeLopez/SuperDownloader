@@ -28,12 +28,12 @@ from app.engine import (
 from app.errors import Status, classify_error, ready
 from app.history import History, HistoryEntry
 from app.settings import Settings
+from tests.conftest import open_window
 
 
 def _display_available() -> bool:
     try:
-        root = tk.Tk()
-        root.destroy()
+        open_window(tk.Tk).destroy()
         return True
     except tk.TclError:
         return False
@@ -164,10 +164,11 @@ def make_app(tmp_path):
     def _make(engine=None, settings=None, sources=None, history=None):
         saved = []
         (tmp_path / "out").mkdir(exist_ok=True)
-        app = MainWindow(settings or Settings(save_folder=str(tmp_path / "out")),
-                         engine or FakeEngine(), login_sources=sources or [NONE_SOURCE, ZEN, CHROME],
-                         check_updates=False, save_settings=saved.append, warm_up_engine=False,
-                         history=history if history is not None else History(persist=False))
+        app = open_window(lambda: MainWindow(
+            settings or Settings(save_folder=str(tmp_path / "out")),
+            engine or FakeEngine(), login_sources=sources or [NONE_SOURCE, ZEN, CHROME],
+            check_updates=False, save_settings=saved.append, warm_up_engine=False,
+            history=history if history is not None else History(persist=False)))
         app.saved_settings = saved
         apps.append(app)
         pump(app, 0.3)
@@ -744,7 +745,7 @@ def test_copied_link_is_used_when_the_app_gets_focus(make_app):
 
 def test_link_already_on_clipboard_at_start_is_not_used(make_app):
     import tkinter
-    root = tkinter.Tk()
+    root = open_window(tkinter.Tk)
     root.clipboard_clear()
     root.clipboard_append("https://www.youtube.com/watch?v=stale")
     root.update()
@@ -841,8 +842,9 @@ def test_folder_setting_persists_across_restart(tmp_path, monkeypatch):
     folder = tmp_path / "Videos"
     folder.mkdir()
     theme.apply()
-    app = MainWindow(settings_mod.load(), FakeEngine(), login_sources=[NONE_SOURCE], check_updates=False,
-                     warm_up_engine=False)
+    app = open_window(lambda: MainWindow(
+        settings_mod.load(), FakeEngine(), login_sources=[NONE_SOURCE], check_updates=False,
+        warm_up_engine=False))
     pump(app, 0.3)
     app.open_settings()
     pump(app, 0.3)
@@ -853,8 +855,9 @@ def test_folder_setting_persists_across_restart(tmp_path, monkeypatch):
     restarted = settings_mod.load()
     assert restarted.effective_save_folder() == folder
     assert restarted.window_geometry  # size/position remembered too
-    app2 = MainWindow(restarted, FakeEngine(), login_sources=[NONE_SOURCE], check_updates=False,
-                      warm_up_engine=False)
+    app2 = open_window(lambda: MainWindow(
+        restarted, FakeEngine(), login_sources=[NONE_SOURCE], check_updates=False,
+        warm_up_engine=False))
     pump(app2, 0.3)
     assert str(folder) in app2.folder_label.cget("text") or "…" in app2.folder_label.cget("text")
     app2.destroy()
